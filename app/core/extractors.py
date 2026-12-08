@@ -9,6 +9,8 @@ are constrained to a closed candidate list.
 from __future__ import annotations
 
 import re
+import unicodedata
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 
@@ -438,36 +440,293 @@ def _safe_date(year: int, month: int, day: int) -> date | None:
 # invoice / receipt number
 # ---------------------------------------------------------------------------
 
-# The trailing lookahead rejects digits that run into letters. A printer's
-# accreditation number '038MP20140000000045' sits next to 'No.' and would
-# otherwise be captured as '038' - a receipt number that never existed.
+_INVOICE_STRONG_WORDS = (
+    r"(?:sales\s*invoice|official\s*receipt|invoice|inv\.?|receipt|"
+    r"\bs\s*\.\s*i(?:\s*\.)?|\bo\s*\.\s*r(?:\s*\.)?|\bsi\b|\bor\b)"
+    r"(?:\s*/\s*(?:or|si|receipt|invoice))?"
+)
+_INVOICE_MEDIUM_WORDS = (
+    r"(?:\bchk\.?|\bcheck|\bbill|\btrans(?:action)?\.?|\btxn\.?|"
+    r"\bref(?:erence)?\.?|\border|\bdoc\.?|\bctrl\.?|\bcontrol)"
+)
+_INVOICE_NUMWORD = r"(?:\s*(?:number|num|n[o0])\b\.?\s*[:.;,#=\-]?|\s*#)"
+_INVOICE_STRONG_DIRECT = (
+    r"(?:sales\s*invoice|official\s*receipt|\binvoice|\binv\.?|\breceipt)\s*[:#]"
+    r"|(?:sales\s*invoice|official\s*receipt|\binvoice|\binv\.?)(?=\s+(?:[A-Za-z]{1,4}[\-/]\d{3,}|(?!(?:19|20)\d{2}(?!\d))\d{4,}))"
+)
+_INVOICE_MEDIUM_DIRECT = (
+    r"\btransaction(?=\s+(?!(?:19|20)\d{2}(?!\d))\d{4,12}(?![.,/\-\d]))"
+)
+_INVOICE_WEAK = (
+    r"(?:\bn[o0]\s*[.:;,]|\bn\s*[\u00b0\u00ba\u00a9\u00a2]|\bn[o0](?=\s+\d{4}))"
+)
+
 INVOICE_LABEL_RE = re.compile(
-    r"(?:invoice\s*(?:number|no|#)|receipt\s*(?:no|#)|"
-    r"\bor\s*no|\bchk\s*no|\bcheck\s*no|\bno[.:;,\u00b0\u00ba]|\bn[\u00b0\u00ba\u00a9\u00a2])"
-    r"\s*[:.;,#]?\s*([0-9]{3,8})(?![0-9A-Za-z])",
+    rf"(?P<strong>{_INVOICE_STRONG_WORDS}{_INVOICE_NUMWORD}|{_INVOICE_STRONG_DIRECT})"
+    rf"|(?P<medium>{_INVOICE_MEDIUM_WORDS}{_INVOICE_NUMWORD}|{_INVOICE_MEDIUM_DIRECT})"
+    rf"|(?P<weak>{_INVOICE_WEAK})",
     re.IGNORECASE,
 )
 
-INVOICE_NOISE = (
-    "authority to print", "ocn", "permit", "accreditation", "booklets", "bklts",
-    "valid until", "atp", "tin", "tel", "phone", "zip",
+# Value after an invoice label: optional 1-4 letter prefix touching digits or joined
+# by - or /, followed by digit-led body (with OCR digit-confusion tolerance and at
+# most a 1-2 digit leading space-split fragment such as '00 12345').
+INVOICE_VALUE_RE = re.compile(
+    r"\s*(?:[:.;,#=\-]\s*){0,2}"
+    r"(?P<val>(?:(?P<prefix>[A-Za-z]{1,4})(?:\s*[\-/]\s*)?)?"
+    r"(?P<body>\d{1,2}\s+\d[0-9OoIl|SB]{2,}(?![/:.,\d])|\d[0-9OoIl|SB]*(?:[\-/]\d[0-9OoIl|SB]*)*))"
+    r"(?![0-9A-Za-z])"
 )
 
+# Precision-first whitelist before bare 'No.': start-of-line, document title, or
+# immediately following a complete left-column TIN/date on a 2-column PH header.
+_WEAK_ALLOWED_BEFORE_RE = re.compile(
+    r"^\s*(?:(?:official\s+receipt|sales\s+invoice|invoice|receipt|o\.?r\.?|s\.?i\.?)\s*[:|\-/]?\s*)?$",
+    re.IGNORECASE,
+)
+_WEAK_COLUMN_PREFIX_RE = re.compile(
+    r"(?:"
+    r"\d{3}[\s\-]\d{3}[\s\-]\d{3}(?:[\s\-]\d{3,5})?"
+    r"|\d{1,2}[\-/]\d{1,2}[\-/]\d{2,4}"
+    r"|\d{4}[\-/]\d{1,2}[\-/]\d{1,2}"
+    r")\s*[:|\-/]?\s*$",
+    re.IGNORECASE,
+)
+_STRONG_MEDIUM_BLOCK_RE = re.compile(
+    r"\b(?:card|acct|account|member|customer|cust|client|vat\s*reg|tin|atp|ocn|permit|accreditation|ptu)\W*$",
+    re.IGNORECASE,
+)
+_DEMOTE_BEFORE_RE = re.compile(
+    r"\b(?:orig(?:inal)?|ref(?:erence)?|void(?:ed)?|return(?:ed)?|reprint\s+of|prev(?:ious)?)\W*$",
+    re.IGNORECASE,
+)
+_INVOICE_FOOTER_LINE_RE = re.compile(
+    r"authority\s+to\s+print|accreditation|\baccr(?:d)?\b|valid\s+until|bklts|booklets|"
+    r"permit\s+to\s+use|shall\s+be\s+valid\s+for",
+    re.IGNORECASE,
+)
+_INVOICE_TITLE_RE = re.compile(
+    r"(?i:official\s+receipt|sales\s+invoice|\binvoice\b)|\bOR\b|\bSI\b"
+)
+_INVOICE_PREFIX_STOPLIST = frozenset({
+    "DATE", "TIME", "TIN", "TEL", "FAX", "QTY", "PCS", "VAT", "CASH", "CARD", "ITEM",
+})
+_INVOICE_DIGIT_MAP = str.maketrans({
+    "O": "0", "o": "0", "I": "1", "l": "1", "|": "1", "S": "5", "B": "8",
+})
+_INVOICE_TIN_SHAPE_RE = re.compile(r"^\d{3}-\d{3}-\d{3}(?:-\d{3,5})?$|^\d{2}-\d{7}$")
+_INVOICE_PHONE_SHAPE_RE = re.compile(
+    r"^(?:09|\+?639)\d{9}$|^[2-8]\d{3}-\d{4}$|^0\d{1,2}-\d-\d{7}$"
+    r"|^0\d{1,2}-\d{3,4}-\d{4}$|^0\d{1,2}-\d{7,8}$|^\d{3}-\d{3}-\d{4}$"
+)
+_INVOICE_DATE_SHAPE_RE = re.compile(
+    r"^(?:0?[1-9]|1[0-2])[\-/](?:0?[1-9]|[12]\d|3[01])[\-/](?:\d{2}|\d{4})$"
+    r"|^(?:0?[1-9]|[12]\d|3[01])[\-/](?:0?[1-9]|1[0-2])[\-/](?:\d{2}|\d{4})$"
+    r"|^(?:19|20)\d{2}[\-/](?:0?[1-9]|1[0-2])[\-/](?:0?[1-9]|[12]\d|3[01])$"
+)
+_INVOICE_TIER_SCORE = {"strong": 30, "medium": 20, "weak": 10}
 
-def find_invoice_number(lines: list[str]) -> tuple[str | None, str | None]:
-    """Return ``(number, evidence_line)``.
 
-    Skips print-shop identifiers - ATP numbers, OCNs and permit numbers all sit
-    next to the word 'No.' and look exactly like receipt numbers.
-    """
-    for line_text in lines:
-        lowered = line_text.casefold()
-        if any(noise in lowered for noise in INVOICE_NOISE):
+@dataclass(frozen=True)
+class InvoiceMatch:
+    number: str | None = None
+    evidence: str | None = None
+    tier: str | None = None
+
+
+@dataclass(frozen=True)
+class _InvoiceCandidate:
+    value: str
+    tier: str
+    score: int
+    reading_index: int
+    line_index: int
+    evidence: str
+
+
+def _as_reading_lines(
+    lines_or_readings: Sequence[str] | Sequence[Sequence[str]],
+) -> list[list[str]]:
+    if not lines_or_readings:
+        return []
+    if isinstance(lines_or_readings[0], str):
+        return [list(lines_or_readings)]  # type: ignore[arg-type]
+    return [list(r) for r in lines_or_readings]  # type: ignore[arg-type]
+
+
+def _normalize_invoice_candidate(
+    prefix_raw: str | None,
+    body_raw: str,
+    raw_val: str,
+    tier: str,
+    forbidden_digits: set[str] | None,
+) -> str | None:
+    prefix = (prefix_raw or "").upper()
+    if prefix in _INVOICE_PREFIX_STOPLIST:
+        return None
+    body = re.sub(r"\s+", "", body_raw).translate(_INVOICE_DIGIT_MAP)
+    digits = re.sub(r"\D", "", body)
+    if len(digits) < 3:
+        return None
+    sep = ""
+    if prefix_raw:
+        after_p = raw_val[len(prefix_raw) :].lstrip()
+        if after_p[:1] in ("-", "/"):
+            sep = after_p[0]
+    full = f"{prefix}{sep}{body}"
+    max_len = 30 if tier == "strong" else 20
+    if not (3 <= len(full) <= max_len):
+        return None
+    if (
+        _INVOICE_TIN_SHAPE_RE.match(full)
+        or _INVOICE_PHONE_SHAPE_RE.match(full)
+        or _INVOICE_DATE_SHAPE_RE.match(full)
+    ):
+        return None
+    if forbidden_digits and re.sub(r"\D", "", full) in forbidden_digits:
+        return None
+    return full
+
+
+def _scan_reading_invoice_candidates(
+    lines: list[str],
+    reading_index: int,
+    forbidden_digits: set[str] | None,
+) -> tuple[list[_InvoiceCandidate], bool]:
+    """Return ``(candidates, saw_label_or_header_title)`` for one OCR reading."""
+    norm_lines = [unicodedata.normalize("NFKC", ln) for ln in lines]
+    total = max(len(norm_lines), 1)
+    header_limit = max(2, (total * 2 + 4) // 5)
+    title_idxs = {
+        idx
+        for idx, ln in enumerate(norm_lines)
+        if not _INVOICE_FOOTER_LINE_RE.search(ln) and _INVOICE_TITLE_RE.search(ln)
+    }
+    saw_hint = any(idx < header_limit for idx in title_idxs)
+    candidates: list[_InvoiceCandidate] = []
+
+    for idx, ln in enumerate(norm_lines):
+        if _INVOICE_FOOTER_LINE_RE.search(ln):
             continue
-        match = INVOICE_LABEL_RE.search(line_text)
-        if match:
-            return match.group(1), line_text
-    return None, None
+        for match in INVOICE_LABEL_RE.finditer(ln):
+            tier = match.lastgroup or "weak"
+            before = ln[: match.start()]
+            if tier == "weak":
+                local_before = re.split(r"\s{2,}|\t|\|", before.rstrip())[-1]
+                if not (
+                    _WEAK_ALLOWED_BEFORE_RE.match(local_before)
+                    or _WEAK_COLUMN_PREFIX_RE.search(before)
+                ):
+                    continue
+                has_punct = any(
+                    ch in match.group(0) for ch in ".:;,\u00b0\u00ba\u00a9\u00a2"
+                )
+                if not has_punct and not any(abs(idx - t) <= 3 for t in title_idxs):
+                    continue
+            else:
+                if _STRONG_MEDIUM_BLOCK_RE.search(before[-30:]):
+                    continue
+                if _DEMOTE_BEFORE_RE.search(before[-25:]):
+                    tier = "weak"
+
+            saw_hint = True
+            vm = INVOICE_VALUE_RE.match(ln, match.end())
+            ev_line = lines[idx]
+            same_line = vm is not None
+            if (
+                vm is None
+                and ln[match.end() :].strip() == ""
+                and idx + 1 < len(norm_lines)
+            ):
+                nxt = norm_lines[idx + 1].strip()
+                if nxt and len(nxt.split()) <= 2 and not _INVOICE_FOOTER_LINE_RE.search(nxt):
+                    nxt_vm = INVOICE_VALUE_RE.match(nxt)
+                    if nxt_vm and nxt[nxt_vm.end() :].strip() == "":
+                        vm = nxt_vm
+                        ev_line = f"{lines[idx]} / {lines[idx + 1]}"
+            if vm is None:
+                continue
+
+            if same_line:
+                after_tail = ln[vm.end() : vm.end() + 12]
+                if re.match(r"^(?:,\d{3})*[.,]\d{2}\b", after_tail):
+                    continue
+
+            full = _normalize_invoice_candidate(
+                vm.group("prefix"),
+                vm.group("body"),
+                vm.group("val"),
+                tier,
+                forbidden_digits,
+            )
+            if full is None:
+                continue
+            if (
+                tier == "weak"
+                and not any(ch in match.group(0) for ch in ".:;,\u00b0\u00ba\u00a9\u00a2")
+                and len(re.sub(r"\D", "", full)) < 4
+            ):
+                continue
+
+            score = _INVOICE_TIER_SCORE[tier]
+            if any(abs(idx - t) <= 3 for t in title_idxs):
+                score += 5
+            if idx < header_limit:
+                score += 2
+            candidates.append(
+                _InvoiceCandidate(full, tier, score, reading_index, idx, ev_line)
+            )
+
+    return candidates, saw_hint
+
+
+def find_invoice_match(
+    lines_or_readings: Sequence[str] | Sequence[Sequence[str]],
+    *,
+    forbidden_digits: set[str] | None = None,
+) -> InvoiceMatch:
+    """Extract the highest-scoring invoice/receipt number with tier metadata."""
+    readings = _as_reading_lines(lines_or_readings)
+    all_candidates: list[_InvoiceCandidate] = []
+    readings_by_value: dict[str, set[int]] = {}
+
+    for r_idx, lines in enumerate(readings):
+        cands, _ = _scan_reading_invoice_candidates(lines, r_idx, forbidden_digits)
+        for cand in cands:
+            all_candidates.append(cand)
+            readings_by_value.setdefault(cand.value, set()).add(r_idx)
+
+    if not all_candidates:
+        return InvoiceMatch()
+
+    def _rank(cand: _InvoiceCandidate) -> tuple[int, int, int]:
+        consensus = 3 if len(readings_by_value.get(cand.value, ())) >= 2 else 0
+        return (cand.score + consensus, -cand.reading_index, -cand.line_index)
+
+    best = max(all_candidates, key=_rank)
+    return InvoiceMatch(number=best.value, evidence=best.evidence, tier=best.tier)
+
+
+def has_invoice_hint(
+    lines_or_readings: Sequence[str] | Sequence[Sequence[str]],
+) -> bool:
+    """Return True when header titles or unmatched labels suggest an invoice number exists."""
+    readings = _as_reading_lines(lines_or_readings)
+    for r_idx, lines in enumerate(readings):
+        _, saw_hint = _scan_reading_invoice_candidates(lines, r_idx, None)
+        if saw_hint:
+            return True
+    return False
+
+
+def find_invoice_number(
+    lines: Sequence[str] | Sequence[Sequence[str]],
+    *,
+    forbidden_digits: set[str] | None = None,
+) -> tuple[str | None, str | None]:
+    """Return ``(number, evidence_line)``."""
+    match = find_invoice_match(lines, forbidden_digits=forbidden_digits)
+    return match.number, match.evidence
 
 
 # ---------------------------------------------------------------------------

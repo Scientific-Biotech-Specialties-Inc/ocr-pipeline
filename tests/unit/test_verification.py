@@ -110,6 +110,39 @@ class TestGroundingRejection:
         assert "transaction_date" in result.rejected
         assert REASON_REJECTED in result.reasons
 
+    def test_ocr_recovered_invoice_number_is_grounded(self):
+        result = verify(
+            {"invoice_number": "0012345"},
+            "OFFICIAL RECEIPT\nNo, 00l2345\nTotal: 100.00",
+            reconciled=True,
+            locale_resolved=True,
+            mean_word_confidence=0.9,
+        )
+        assert result.fields["invoice_number"] == "0012345"
+        assert "invoice_number" not in result.rejected
+
+        spaced = verify(
+            {"invoice_number": "R-2547"},
+            "Receipt No: R - 2547\nTotal: 51.30",
+            reconciled=True,
+            locale_resolved=True,
+            mean_word_confidence=0.9,
+        )
+        assert spaced.fields["invoice_number"] == "R-2547"
+        assert "invoice_number" not in spaced.rejected
+
+    def test_ungrounded_invoice_number_is_rejected(self):
+        result = verify(
+            {"invoice_number": "999999"},
+            "OFFICIAL RECEIPT\nNo, 0012345\nTotal: 100.00",
+            reconciled=True,
+            locale_resolved=True,
+            mean_word_confidence=0.9,
+        )
+        assert result.fields["invoice_number"] is None
+        assert "invoice_number" in result.rejected
+        assert REASON_REJECTED in result.reasons
+
 
 class TestUnreconciledMoney:
     def test_misread_tax_figure_is_withheld(self):

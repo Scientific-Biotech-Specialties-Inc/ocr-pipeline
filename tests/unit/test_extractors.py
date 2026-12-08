@@ -4,12 +4,16 @@ These cases are drawn from real failures observed in the sample corpus rather
 than invented, so a regression here means a receipt that used to work has broken.
 """
 
+import pytest
+
 from app.core.extractors import (
     find_address_candidates,
     find_dates,
+    find_invoice_match,
     find_invoice_number,
     find_tax_ids,
     format_tax_id,
+    has_invoice_hint,
     select_vendor_tax_id,
 )
 
@@ -201,6 +205,94 @@ class TestInvoiceNumber:
             ["No, 38326 aoe aera : _Date: 07-05-2026", "SALES INVOICE"]
         )
         assert number == "38326"
+
+    @pytest.mark.parametrize(
+        ("lines", "expected"),
+        [
+            (["No , 0012345"], "0012345"),
+            (["N0, 0012345"], "0012345"),
+            (["No\uff1a0012345"], "0012345"),
+            (["No\uff0c 0012345"], "0012345"),
+            (["No. 00 12345"], "0012345"),
+            (["SALES INVOICE No,", "0012345"], "0012345"),
+            (["SALES INVOICE No ,", "00987"], "00987"),
+            (["No, 0012345      TIN: 123-456-789-000"], "0012345"),
+            (["VAT Reg. TIN: 123-456-789-000   No, 0012345"], "0012345"),
+            (["TIN: 123-456-789-000 No, 0012345"], "0012345"),
+            (["Printing Press", "OR No. 4521"], "4521"),
+            (["Bldg No. 123 Ayala Ave", "OFFICIAL RECEIPT", "No. 0045123"], "0045123"),
+            (["Check #A008763"], "A008763"),
+            (["Check #a008763"], "A008763"),
+            (["RECEIPT: #R-2547   TABLE:   12"], "R-2547"),
+            (["Receipt No: R - 2547"], "R-2547"),
+            (["S . I . # 211302"], "211302"),
+            (["Invoice No. 7534001850400421435062"], "7534001850400421435062"),
+            (["No. 7534001850400421435062"], None),
+            (["No, 00l2345"], "0012345"),
+            (["OSCA/PWD ID No: 12345"], None),
+            (["Pump No. 0004"], None),
+            (["Item No. 004512"], None),
+            (["PTU No. FP0123456789"], None),
+            (["Acc. No. 038-0000123"], None),
+            (["Terminal No. 00123", "Table No. 123"], None),
+            (["No. 123-456-789"], None),
+            (["No. 8123-4567"], None),
+            (["No. 1,234.50"], None),
+            (["No. 123,456.78"], None),
+            (["No. 0012345 07/05/2026"], "0012345"),
+            (["No. 12345 2 x Coke"], "12345"),
+            (["No. DATE 12052026"], None),
+            (["No. of Items: 123", "1000"], None),
+            (["Invoice: 12345"], "12345"),
+            (["POS Trans No. 000998"], "000998"),
+            (["Orig. Invoice No. 0045", "OR No. 0099"], "0099"),
+            (["Tel.   No.: 02-8-2564681", "OFFICIAL RECEIPT", "No. 0108"], "0108"),
+            (["Inv. No. 556677"], "556677"),
+            (["Invoice/OR No. 889900"], "889900"),
+            (["Invoice 12345"], "12345"),
+            (["Sales Invoice 0012345"], "0012345"),
+            (["Invoice A-1234"], "A-1234"),
+            (["Invoice 2026"], None),
+            (["Ref. No. 445566"], "445566"),
+            (["Control No. 778899"], "778899"),
+            (["Transaction 78452"], "78452"),
+        ],
+    )
+    def test_tiered_and_edge_cases(self, lines, expected):
+        number, _ = find_invoice_number(lines)
+        assert number == expected
+
+    def test_rejects_forbidden_tin_or_date_digits(self):
+        number, _ = find_invoice_number(["No. 12052026"], forbidden_digits={"12052026"})
+        assert number is None
+
+    def test_per_reading_isolation_and_consensus(self):
+        # Next-line value must not bleed across separate OCR readings.
+        cross_reading = find_invoice_match([["SALES INVOICE No,"], ["0012345"]])
+        assert cross_reading.number is None
+
+        # Consensus across two readings breaks ties cleanly.
+        match = find_invoice_match([
+            ["Trans No. 1111", "OR No. 0012345"],
+            ["OR No. 0012345"],
+        ])
+        assert match.number == "0012345"
+        assert match.tier == "strong"
+
+    def test_has_invoice_hint_is_header_scoped(self):
+        assert has_invoice_hint(["OFFICIAL RECEIPT", "Total 100.00"]) is True
+        assert has_invoice_hint(["Sales Invoice No.", "blurred"]) is True
+        # BIR 5-year footer disclaimer must not trigger header recovery.
+        assert (
+            has_invoice_hint([
+                "ACME STORE",
+                "123 Main St",
+                "Item A 50.00",
+                "Total 50.00",
+                "THIS INVOICE SHALL BE VALID FOR FIVE (5) YEARS",
+            ])
+            is False
+        )
 
 
 class TestAddressCandidates:

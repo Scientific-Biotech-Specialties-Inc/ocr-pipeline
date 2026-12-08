@@ -114,6 +114,7 @@ class SegmentAnalysis:
     vendor_name: str | None = None
     vendor_tax_id: str | None = None
     invoice_number: str | None = None
+    invoice_tier: str | None = None
     transaction_date: str | None = None
     currency: str | None = None
     total_amount: float | None = None
@@ -698,6 +699,7 @@ def analyze_segment(index: int, image: Image.Image, reading: OcrReading) -> Segm
         vendor_name=vendor_name,
         vendor_tax_id=vendor_tax_id,
         invoice_number=fields.get("invoice_number"),
+        invoice_tier=extraction.invoice_tier,
         transaction_date=fields.get("transaction_date"),
         currency=fields.get("currency"),
         total_amount=total_amount,
@@ -717,7 +719,11 @@ def _has_identity_conflict(a: SegmentAnalysis, b: SegmentAnalysis) -> bool:
         if len(tin_a) >= 9 and len(tin_b) >= 9 and tin_a[:9] != tin_b[:9]:
             return True
 
-    if a.invoice_number and b.invoice_number:
+    if (
+        a.invoice_number
+        and b.invoice_number
+        and (a.invoice_tier or "strong") == (b.invoice_tier or "strong")
+    ):
         inv_a = re.sub(r"[^A-Za-z0-9]", "", str(a.invoice_number)).upper()
         inv_b = re.sub(r"[^A-Za-z0-9]", "", str(b.invoice_number)).upper()
         if inv_a and inv_b and inv_a != inv_b:
