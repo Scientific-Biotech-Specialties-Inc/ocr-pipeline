@@ -39,6 +39,7 @@ from app.core.callback import send_callback, send_callback_with_response
 from app.core.categorize import _cosine
 from app.core.confidence import ConfidenceBreakdown, compute_confidence
 from app.core.extraction import Extraction, extract, fast_path_sufficient
+from app.core.extractors import has_invoice_hint, text_lines
 from app.core.file_cache import (
     OCR_CACHE_VERSION,
     compute_content_hash,
@@ -1158,6 +1159,52 @@ async def _serve_cached_ocr_result(
     logger.info("Job %s completed via 90-day cache hit (t_embed=%.3fs, t_dup=%.3fs)", job_id, t_embed, t_dup)
 
 
+def _needs_invoice_header_recovery(baseline: Extraction, bundle: OcrBundle) -> bool:
+    """True when invoice_number is absent but header titles/labels warrant a crop re-read."""
+    if baseline.fields.get("invoice_number") is not None:
+        return False
+    reading_lines = [
+        text_lines(reading.lines)
+        for reading in [bundle.primary, *bundle.supporting]
+        if reading.lines
+    ]
+    return has_invoice_hint(reading_lines or [baseline.lines])
+
+
+async def _recover_header_into_bundle(
+    image: Image.Image,
+    bundle: OcrBundle,
+    baseline: Extraction,
+    *,
+    caller_country: str | None,
+    caller_currency: str | None,
+    caller_location: str | None,
+    embedder=None,
+) -> tuple[Extraction, float]:
+    """Run top-30% CLAHE crop recovery, append to ``bundle``, and re-extract."""
+    t0_rec = time.perf_counter()
+    loop = asyncio.get_running_loop()
+    rec_reading = await loop.run_in_executor(
+        ocr_executor, read_region_recovery, image, 0.0, 0.30, "eng"
+    )
+    elapsed = time.perf_counter() - t0_rec
+    if rec_reading:
+        if isinstance(rec_reading, list):
+            bundle.supporting.extend(rec_reading)
+            bundle.all_readings.extend(rec_reading)
+        else:
+            bundle.supporting.append(rec_reading)
+            bundle.all_readings.append(rec_reading)
+        baseline = extract(
+            bundle,
+            caller_country=caller_country,
+            caller_currency=caller_currency,
+            caller_location=caller_location,
+            embedder=embedder,
+        )
+    return baseline, elapsed
+
+
 async def _read_and_extract(
     images: list[Image.Image],
     *,
@@ -1191,30 +1238,22 @@ async def _read_and_extract(
                     caller_location=caller_location,
                 )
                 if fast_path_sufficient(baseline) and baseline.fields.get("transaction_date") is not None:
-                    # Check if location or vendor is missing; try cheap header crop recovery before shipping
+                    # Check if location, vendor, or hinted invoice number is missing; try cheap header crop recovery before shipping
                     needs_header_rec = (
                         (baseline.fields.get("location") is None and caller_location is None)
                         or baseline.fields.get("vendor_name") is None
+                        or _needs_invoice_header_recovery(baseline, bundle)
                     )
                     if needs_header_rec:
                         try:
-                            loop = asyncio.get_running_loop()
-                            rec_reading = await loop.run_in_executor(
-                                ocr_executor, read_region_recovery, image, 0.0, 0.30, "eng"
+                            baseline, _ = await _recover_header_into_bundle(
+                                image,
+                                bundle,
+                                baseline,
+                                caller_country=caller_country,
+                                caller_currency=caller_currency,
+                                caller_location=caller_location,
                             )
-                            if rec_reading:
-                                if isinstance(rec_reading, list):
-                                    bundle.supporting.extend(rec_reading)
-                                    bundle.all_readings.extend(rec_reading)
-                                else:
-                                    bundle.supporting.append(rec_reading)
-                                    bundle.all_readings.append(rec_reading)
-                                baseline = extract(
-                                    bundle,
-                                    caller_country=caller_country,
-                                    caller_currency=caller_currency,
-                                    caller_location=caller_location,
-                                )
                         except Exception as rec_exc:  # noqa: BLE001
                             logger.debug("Header region recovery skipped: %s", rec_exc)
 
@@ -1317,6 +1356,21 @@ async def _extract_ordered_segment_group(
     )
 
     if is_sufficient:
+        if ordered_pairs and _needs_invoice_header_recovery(baseline, merged_bundle):
+            try:
+                first_img, _ = ordered_pairs[0]
+                baseline, rec_elapsed = await _recover_header_into_bundle(
+                    first_img,
+                    merged_bundle,
+                    baseline,
+                    caller_country=caller_country,
+                    caller_currency=caller_currency,
+                    caller_location=caller_location,
+                    embedder=embedder,
+                )
+                metrics["engine"] += rec_elapsed
+            except Exception as rec_exc:  # noqa: BLE001
+                logger.debug("Multi-segment invoice header recovery skipped: %s", rec_exc)
         await normalize_extraction(baseline, merged_bundle, use_llm=False)
         return merged_bundle, baseline, metrics, gap_suspected
 
@@ -1326,10 +1380,21 @@ async def _extract_ordered_segment_group(
     )
     needs_date_recovery = baseline.fields.get("transaction_date") is None
     needs_location_recovery = baseline.fields.get("location") is None and caller_location is None
-    if (needs_total_recovery or needs_vendor_recovery or needs_date_recovery or needs_location_recovery) and ordered_pairs:
+    needs_invoice_recovery = _needs_invoice_header_recovery(baseline, merged_bundle)
+    if (
+        needs_total_recovery
+        or needs_vendor_recovery
+        or needs_date_recovery
+        or needs_location_recovery
+        or needs_invoice_recovery
+    ) and ordered_pairs:
         logger.info(
-            "Multi-segment fast path: targeted recovery triggered (needs_total=%s, needs_vendor=%s, needs_date=%s, needs_location=%s)",
-            needs_total_recovery, needs_vendor_recovery, needs_date_recovery, needs_location_recovery,
+            "Multi-segment fast path: targeted recovery triggered (needs_total=%s, needs_vendor=%s, needs_date=%s, needs_location=%s, needs_invoice=%s)",
+            needs_total_recovery,
+            needs_vendor_recovery,
+            needs_date_recovery,
+            needs_location_recovery,
+            needs_invoice_recovery,
         )
         t0_rec = time.perf_counter()
         recovery_tasks = []
@@ -1338,7 +1403,12 @@ async def _extract_ordered_segment_group(
             recovery_tasks.append(
                 loop.run_in_executor(ocr_executor, read_region_recovery, last_img, 0.65, 1.0, "eng")
             )
-        if needs_vendor_recovery or needs_date_recovery or needs_location_recovery:
+        if (
+            needs_vendor_recovery
+            or needs_date_recovery
+            or needs_location_recovery
+            or needs_invoice_recovery
+        ):
             first_img, _ = ordered_pairs[0]
             recovery_tasks.append(
                 loop.run_in_executor(ocr_executor, read_region_recovery, first_img, 0.0, 0.30, "eng")

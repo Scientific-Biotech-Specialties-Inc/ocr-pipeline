@@ -806,6 +806,7 @@ async def test_worker_serves_valid_cache_with_total_amount():
     [
         {"cache_version": None},
         {"cache_version": 1},
+        {"cache_version": 2},
         {"callback_fields": {"vendor_name": None, "total_amount": 150.00}},
         {"callback_fields": {"vendor_name": "Swag t", "total_amount": 150.00}},
         {

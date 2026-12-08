@@ -282,6 +282,15 @@ def test_has_identity_conflict_all_dimensions():
         SegmentAnalysis(index=1, total_amount=251.50, has_footer=True),
     ) is True
 
+    # Cross-tier invoice labels (e.g. header OR No. vs footer Trans No.) on one receipt must not split
+    header_strong = SegmentAnalysis(index=0, invoice_number="0012345", invoice_tier="strong")
+    footer_medium = SegmentAnalysis(index=1, invoice_number="998", invoice_tier="medium")
+    assert _has_identity_conflict(header_strong, footer_medium) is False
+
+    # Same-tier different invoice numbers still conflict
+    other_strong = SegmentAnalysis(index=1, invoice_number="0012346", invoice_tier="strong")
+    assert _has_identity_conflict(header_strong, other_strong) is True
+
 
 def test_group_segments_one_long_overlapping_receipt_stays_together():
     img = Image.new("RGB", (450, 600))

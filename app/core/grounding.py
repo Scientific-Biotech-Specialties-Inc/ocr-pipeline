@@ -101,7 +101,31 @@ def is_grounded(field_name: str, value: Any, ocr_text: str) -> bool:
             ):
                 return True
         return False
+    if field_name == "invoice_number":
+        return _invoice_grounded(value, ocr_text)
     return normalize_text(value) in normalize_text(ocr_text)
+
+
+def _invoice_grounded(value: Any, ocr_text: str) -> bool:
+    """Ground invoice numbers across whitespace/separator cleanup and digit-confusion fixes."""
+    norm_val = normalize_text(value)
+    norm_corpus = normalize_text(ocr_text)
+    if norm_val in norm_corpus:
+        return True
+    compact_val = re.sub(r"[\s\-/]+", "", norm_val)
+    compact_corpus = re.sub(r"[\s\-/]+", "", norm_corpus)
+    if compact_val and compact_val in compact_corpus:
+        return True
+    if len(digits_only(value)) >= 3:
+        fixed_val = re.sub(
+            r"[\s\-/]+", "", normalize_text(str(value).translate(_OCR_CHAR_MAP))
+        )
+        fixed_corpus = re.sub(
+            r"[\s\-/]+", "", normalize_text(ocr_text.translate(_OCR_CHAR_MAP))
+        )
+        if fixed_val and fixed_val in fixed_corpus:
+            return True
+    return False
 
 
 def _money_grounded(value: Any, digit_stream: str) -> bool:
