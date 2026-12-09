@@ -131,7 +131,7 @@ Authorization: Bearer <SERMS_API_KEY|PRS_API_KEY>
 | Method | Path | Description |
 |--------|------|-------------|
 | `GET` | `/api/health` | Liveness (dependency checks currently stubbed) |
-| `POST` | `/api/ocr/process` | Queue receipt OCR (returns `202` + `job_id`) |
+| `POST` | `/api/ocr/process` | Queue receipt OCR — or payout-proof OCR with `mode: "payout_proof"` (returns `202` + `job_id`) |
 | `POST` | `/api/duplicate-check` | Embedding similarity check |
 | `GET` | `/api/jobs/{job_id}/status` | Job status |
 | `GET` | `/api/metrics` | Aggregate processing metrics |

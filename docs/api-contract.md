@@ -129,6 +129,14 @@ Sent to the provided `callback_url`. When post-OCR or post-verification evaluati
 > **Note on `discount_type` & `discount_amount`:** `discount_type` is one of `none | senior | pwd | student | promo | employee | other` when a discount is detected (omitted when no discount is present). `discount_amount` is the positive total discount deducted from the gross receipt items/sales.
 > **Note on `items[].price`:** `price` is always emitted as the **line total** (extended amount for that item row, already accounting for `quantity`). Consumers must sum `item.price` directly rather than multiplying `item.quantity * item.price` again.
 
+### Payout proof mode (`mode: "payout_proof"`)
+SERMS Finance disbursement proofs (bank-transfer / e-wallet screenshots and scanned transfer-confirmation PDFs) are dispatched with `mode: "payout_proof"` and `proof_id` set to the SERMS payout-proof id. This mode reuses the same OCR engines but extracts transfer fields with label anchors instead of running receipt vendor/items completeness gates:
+
+- **Never rejects synchronously.** Pre-OCR quality failures and missing critical fields return via the async callback with `status: "rejected"` (no `422` response is sent in this mode).
+- **Field rejection only when `amount` or `reference_number` cannot be extracted and grounded** in OCR text; all other fields are returned extracted-or-null for the caller’s matcher to judge.
+- **Callback payload:** `{proof_id, status, amount, transfer_fee, transfer_date, reference_number, recipient_name, account_last4, confidence (0.0-1.0), redaction_boxes}` where `redaction_boxes` carries `{x, y, width, height}` boxes keyed by `source_account` / `source_balance` for masking the employee-safe proof copy. Rejected callbacks add `rejection_code` / `rejection_reason` / `error`.
+- Receipt mode (no `mode`, or `mode: "receipt"`) is unchanged. Unknown modes are rejected with a validation error.
+
 ### POST `/api/duplicate-check`
 Checks for duplicate receipts.
 ```json
