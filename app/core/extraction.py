@@ -22,7 +22,7 @@ from app.core.extractors import (
     VendorCandidates,
     find_address_candidates,
     find_dates,
-    find_invoice_number,
+    find_invoice_match,
     find_tax_ids,
     find_vendor_candidates,
     select_vendor_tax_id,
@@ -32,6 +32,7 @@ from app.core.financial_semantics import FinancialSemantics, infer_tax_basis
 from app.core.items import ItemScan, parse_items_candidates, reconcile_items
 from app.core.layout import LayoutScan, classify_discount_type, scan_layout
 from app.core.locale import LocaleGuess, resolve_locale
+from app.core.numbers import digits_only
 from app.core.ocr_engine import OcrBundle
 from app.core.reconcile import (
     MoneyResult,
@@ -60,6 +61,7 @@ class Extraction:
     evidence: dict[str, str] = field(default_factory=dict)
     lines: list[str] = field(default_factory=list)
     financial_semantics: FinancialSemantics | None = None
+    invoice_tier: str | None = None
 
     @property
     def reconciled(self) -> bool:
@@ -137,7 +139,27 @@ def extract(
     dates = find_dates(pooled_lines, country=locale.country)
     best_date = dates[0] if dates and dates[0].score > 0 else None
 
-    invoice_number, invoice_line = find_invoice_number(pooled_lines)
+    forbidden_digits: set[str] = {t.normalized for t in tax_ids if t.normalized}
+    if best_date:
+        forbidden_digits.update({
+            best_date.value.strftime("%Y%m%d"),
+            best_date.value.strftime("%m%d%Y"),
+            best_date.value.strftime("%d%m%Y"),
+        })
+        raw_date_digits = digits_only(best_date.raw)
+        if len(raw_date_digits) >= 6:
+            forbidden_digits.add(raw_date_digits)
+
+    reading_line_lists = [
+        text_lines(reading.lines)
+        for reading in [bundle.primary, *bundle.supporting]
+        if reading.lines
+    ]
+    inv_match = find_invoice_match(
+        reading_line_lists or [pooled_lines],
+        forbidden_digits=forbidden_digits or None,
+    )
+    invoice_number, invoice_line = inv_match.number, inv_match.evidence
     readings_conf = [_lines_with_confidence(reading) for reading in [bundle.primary, *bundle.supporting]]
     vendors = find_vendor_candidates(readings_conf)
     vendor_choice = select_vendor_name(
@@ -221,6 +243,7 @@ def extract(
     extraction.vendor_choice = vendor_choice
     extraction.category_choice = category
     extraction.item_scan = item_scan
+    extraction.invoice_tier = inv_match.tier
 
     extraction.evidence.update(money.evidence)
     if discount_type:

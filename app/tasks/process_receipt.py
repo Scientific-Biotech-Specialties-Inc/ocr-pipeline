@@ -1,4 +1,5 @@
 import asyncio
+from app.core.payout_pipeline import process_payout_proof
 from app.core.pipeline import process_receipt
 from app.tasks.celery_app import celery_app
 
@@ -26,9 +27,23 @@ def process_receipt_task(
     country: str | None = None,
     currency: str | None = None,
     location: str | None = None,
+    mode: str | None = None,
+    proof_id: int | None = None,
 ):
     loop = get_loop()
     try:
+        if (mode or "").strip().lower() == "payout_proof":
+            loop.run_until_complete(
+                process_payout_proof(
+                    job_id,
+                    proof_id if proof_id is not None else receipt_id,
+                    file_url,
+                    callback_url,
+                    source_service,
+                    file_urls=file_urls,
+                )
+            )
+            return
         loop.run_until_complete(
             process_receipt(
                 job_id,

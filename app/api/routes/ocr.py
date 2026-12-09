@@ -39,6 +39,7 @@ async def process_receipt(
     source_service: str = Depends(verify_api_key),
 ):
     request.source_service = source_service
+    is_payout_mode = request.mode == "payout_proof"
 
     urls = request.file_urls if (request.file_urls and len(request.file_urls) > 0) else ([request.file_url] if request.file_url else [])
     if not urls:
@@ -63,8 +64,14 @@ async def process_receipt(
             res = await asyncio.to_thread(check_image_quality, pil_img)
             return idx, url, file_bytes, res
 
-        check_tasks = [_check_one_segment(i, u) for i, u in enumerate(urls)]
-        segment_results = await asyncio.gather(*check_tasks)
+        # Payout mode skips the sync download+quality gate entirely (worker
+        # re-checks once): SERMS dispatches with a 10s timeout, and slow sync
+        # checks there caused timeout-driven duplicate dispatch retries.
+        segment_results = (
+            []
+            if is_payout_mode
+            else await asyncio.gather(*[_check_one_segment(i, u) for i, u in enumerate(urls)])
+        )
         segment_results.sort(key=lambda x: x[0])
 
         non_pdf_results = [item[3] for item in segment_results if item[3] is not None]
@@ -84,7 +91,8 @@ async def process_receipt(
             else None
         )
 
-        if failing_item is not None:
+        # Payout proofs never sync-reject: quality failures return via async callback.
+        if failing_item is not None and not is_payout_mode:
             idx, _url, _file_bytes, result = failing_item
             segment_idx = idx if len(urls) > 1 else None
             reason = result.rejection_reason or "Image quality check failed."
@@ -184,6 +192,8 @@ async def process_receipt(
         "currency": request.currency,
         "location": request.location,
         "status": "queued",
+        "mode": request.mode,
+        "proof_id": request.proof_id,
     }
     await MongoDBClient.create_job(job_data)
 
@@ -198,6 +208,8 @@ async def process_receipt(
         country=request.country,
         currency=request.currency,
         location=request.location,
+        mode=request.mode,
+        proof_id=request.proof_id,
     )
 
     return OcrProcessResponse(

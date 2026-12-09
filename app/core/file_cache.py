@@ -20,7 +20,7 @@ from app.config import settings
 
 logger = logging.getLogger(__name__)
 
-OCR_CACHE_VERSION = 2
+OCR_CACHE_VERSION = 3
 
 _redis_client: aioredis.Redis | None = None
 _redis_warning_logged = False

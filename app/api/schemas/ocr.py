@@ -24,6 +24,21 @@ class OcrProcessRequest(BaseModel):
     currency: Optional[str] = None
     location: Optional[str] = None
     force_process: bool = False
+    mode: Optional[str] = None
+    proof_id: Optional[int] = None
+    prompt_instruction: Optional[str] = None
+
+    @field_validator("mode", mode="before")
+    @classmethod
+    def normalize_mode(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        text = str(value).strip().lower()
+        if not text:
+            return None
+        if text not in ("receipt", "payout_proof"):
+            raise ValueError(f"Unsupported OCR mode: {text}")
+        return text
 
     @field_validator("country", mode="before")
     @classmethod
