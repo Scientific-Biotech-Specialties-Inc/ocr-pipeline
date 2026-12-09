@@ -5,7 +5,7 @@ but with invented names and account numbers. No real PII is committed.
 """
 
 from io import BytesIO
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from PIL import Image
