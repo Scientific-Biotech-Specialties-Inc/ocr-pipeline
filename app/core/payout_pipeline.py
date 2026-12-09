@@ -9,26 +9,60 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 
 from app.config import settings
-from app.core.callback import send_callback
+from app.core.callback import send_callback_with_response
 from app.core.image_quality import check_image_quality, select_quality_failure
-from app.core.ocr_engine import OcrReading, ocr_executor, read_segment_fast
+from app.core.ocr_engine import OcrReading, ocr_executor, read_fast, read_segment_fast
 from app.core.payout_proof import (
     PayoutExtraction,
     build_payout_callback_payload,
     extract_payout_fields,
 )
 from app.core.pipeline import download_file, load_images
-from app.core.segment_merger import merge_segment_readings, split_tall_image_into_strips
 from app.db.mongodb import MongoDBClient
 
 logger = logging.getLogger(__name__)
 
 
-async def _send(proof_id: int, callback_url: str | None, payload: dict) -> None:
-    if callback_url:
-        await send_callback(callback_url, payload)
+def _callback_backoffs() -> list[float]:
+    values: list[float] = []
+    for part in str(settings.callback_backoff_seconds or "").split(","):
+        try:
+            values.append(float(part.strip()))
+        except ValueError:
+            continue
+    return values or [10.0, 30.0]
+
+
+async def _send(proof_id: int, callback_url: str | None, payload: dict) -> bool:
+    """Deliver callback with bounded retries; return actual delivery result."""
+    if not callback_url:
+        return False
+    attempts = max(1, int(settings.callback_max_retries or 1))
+    backoffs = _callback_backoffs()
+    for attempt in range(1, attempts + 1):
+        ok, _body = await send_callback_with_response(callback_url, payload)
+        if ok:
+            if attempt > 1:
+                logger.info(
+                    "Payout proof %s callback delivered on attempt %d/%d",
+                    proof_id, attempt, attempts,
+                )
+            return True
+        if attempt < attempts:
+            delay = backoffs[min(attempt - 1, len(backoffs) - 1)]
+            logger.warning(
+                "Payout proof %s callback attempt %d/%d failed; retrying in %.0fs",
+                proof_id, attempt, attempts, delay,
+            )
+            await asyncio.sleep(delay)
+    logger.error(
+        "Payout proof %s callback failed after %d attempts (url=%s)",
+        proof_id, attempts, callback_url,
+    )
+    return False
 
 
 async def process_payout_proof(
@@ -64,38 +98,33 @@ async def process_payout_proof(
                 rejection_reason=reason,
                 rejection_code=quality_failure.rejection_code or "quality_failed",
             )
-            await MongoDBClient.update_job_status(job_id, "rejected")
-            await _send(proof_id, callback_url, payload)
+            delivered = await _send(proof_id, callback_url, payload)
+            await MongoDBClient.update_job_status(job_id, "rejected" if delivered else "failed")
             logger.warning(
-                "Payout proof %s rejected pre-OCR (code=%s)", proof_id, payload["rejection_code"]
+                "Payout proof %s rejected pre-OCR (code=%s, delivered=%s)",
+                proof_id, payload["rejection_code"], delivered,
             )
             return
 
+        # Paddle primary + Tesseract corroboration: Tesseract's preprocessed
+        # pass drops inverted (white-on-color) screenshot headers entirely,
+        # while Paddle reads them; Tesseract body text in turn corroborates
+        # amounts Paddle spaces out. Both are single passes — no tiling, no
+        # pooled variant search — so this stays seconds-scale.
         loop = asyncio.get_running_loop()
-        readings: list[OcrReading] = []
-
-        if len(images) == 1 and settings.ocr_virtual_tiling:
-            strips = split_tall_image_into_strips(images[0])
-            if len(strips) > 1:
-                results = await asyncio.gather(
-                    *(loop.run_in_executor(ocr_executor, read_segment_fast, strip, "eng") for strip in strips),
-                    return_exceptions=True,
-                )
-                segments = [
-                    (strip, res)
-                    for strip, res in zip(strips, results)
-                    if not isinstance(res, Exception)
-                ]
-                if segments:
-                    merged, _gap = merge_segment_readings(segments)
-                    readings = [merged]
-
-        if not readings:
-            results = await asyncio.gather(
-                *(loop.run_in_executor(ocr_executor, read_segment_fast, img, "eng") for img in images),
-                return_exceptions=True,
-            )
-            readings = [res for res in results if not isinstance(res, Exception)]
+        t_ocr = time.perf_counter()
+        ocr_tasks = []
+        for img in images:
+            ocr_tasks.append(loop.run_in_executor(ocr_executor, read_segment_fast, img, "eng"))
+            ocr_tasks.append(loop.run_in_executor(ocr_executor, read_fast, img, "eng"))
+        results = await asyncio.gather(*ocr_tasks, return_exceptions=True)
+        readings: list[OcrReading] = [
+            res for res in results if not isinstance(res, Exception) and res.text.strip()
+        ]
+        logger.info(
+            "Payout proof %s OCR done in %.1fs (%d readings)",
+            proof_id, time.perf_counter() - t_ocr, len(readings),
+        )
 
         if not readings:
             payload = {
@@ -103,18 +132,20 @@ async def process_payout_proof(
                 "status": "failed",
                 "error": "OCR produced no readable text from the payout proof image.",
             }
-            await MongoDBClient.update_job_status(job_id, "failed")
             await _send(proof_id, callback_url, payload)
+            await MongoDBClient.update_job_status(job_id, "failed")
             return
 
         extraction = extract_payout_fields(readings)
         payload = build_payout_callback_payload(proof_id, extraction)
+        delivered = await _send(proof_id, callback_url, payload)
         await MongoDBClient.update_job_status(
-            job_id, "completed" if payload["status"] == "completed" else "rejected"
+            job_id,
+            ("completed" if payload["status"] == "completed" else "rejected") if delivered else "failed",
         )
-        await _send(proof_id, callback_url, payload)
         logger.info(
-            "Payout proof %s callback sent (status=%s)", proof_id, payload["status"]
+            "Payout proof %s processed (status=%s, callback_delivered=%s)",
+            proof_id, payload["status"], delivered,
         )
     except Exception as exc:  # noqa: BLE001
         logger.exception("Payout proof pipeline failed for proof_id=%s", proof_id)

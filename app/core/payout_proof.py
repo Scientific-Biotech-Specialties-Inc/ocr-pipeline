@@ -118,7 +118,30 @@ def _money(match_value: str) -> float:
     return round(float(match_value.replace(",", "")), 2)
 
 
+def _normalize_money_spacing(value: str) -> str:
+    """Collapse PaddleOCR's spaced punctuation inside money tokens (``3 , 200.00``)."""
+    normalized = re.sub(r"\s+", " ", value)
+    for _ in range(3):
+        collapsed = re.sub(r"(\d)\s*,\s*(\d)", r"\1,\2", normalized)
+        collapsed = re.sub(r"(\d)\s*\.\s*(\d)", r"\1.\2", collapsed)
+        if collapsed == normalized:
+            break
+        normalized = collapsed
+    return normalized
+
+
+def _normalize_date_spacing(value: str) -> str:
+    """Collapse OCR spacing around date punctuation (``Dec 01 , 2026 08 : 39``)."""
+    normalized = re.sub(r"\s+", " ", value)
+    normalized = re.sub(r"\s+,", ",", normalized)
+    normalized = re.sub(r",\s*(\d)", r", \1", normalized)
+    normalized = re.sub(r"(\d)\s*:\s*(\d)", r"\1:\2", normalized)
+    return normalized
+
+
 def _find_amount(lines: list[str], text: str) -> tuple[float | None, int | None]:
+    lines = [_normalize_money_spacing(line) for line in lines]
+    text = _normalize_money_spacing(text)
     for idx, line in enumerate(lines):
         if EXCLUDED_MONEY_LINE_RE.search(line):
             continue
@@ -154,6 +177,8 @@ def _find_amount(lines: list[str], text: str) -> tuple[float | None, int | None]
 
 
 def _find_fee(lines: list[str], text: str) -> float | None:
+    lines = [_normalize_money_spacing(line) for line in lines]
+    text = _normalize_money_spacing(text)
     for line in lines:
         match = FEE_RE.search(line)
         if match:
@@ -199,6 +224,8 @@ def _match_date_patterns(subject: str) -> str | None:
 
 
 def _find_transfer_date(lines: list[str], text: str) -> str | None:
+    lines = [_normalize_date_spacing(line) for line in lines]
+    text = _normalize_date_spacing(text)
     for line in lines:
         if DATE_PRIMARY_LABEL_RE.search(line):
             parsed = _match_date_patterns(line)
@@ -215,15 +242,26 @@ def _find_transfer_date(lines: list[str], text: str) -> str | None:
 
 
 def _find_reference(lines: list[str], text: str) -> str | None:
-    for match in REFERENCE_RE.finditer(text):
+    collapsed = re.sub(r"\s+", " ", text)
+    pos = 0
+    while pos < len(collapsed):
+        match = REFERENCE_RE.search(collapsed, pos)
+        if not match:
+            break
         candidate = match.group(1).strip(" \t\r\n.,;:")
         if re.search(r"\d", candidate):
             return candidate
+        # Label consumed the next field's label (two-column layouts): keep scanning.
+        pos = match.start() + 1
+    # Label-only line (two-column screenshots put values on the following lines,
+    # possibly not immediately: the interleaved date value can sit in between).
     for idx, line in enumerate(lines):
-        if REFERENCE_LABEL_ONLY_RE.search(line) and idx + 1 < len(lines):
-            token_match = re.search(r"([A-Z0-9][A-Z0-9\-_]{4,60})", lines[idx + 1], re.IGNORECASE)
-            if token_match and re.search(r"\d", token_match.group(1)):
-                return token_match.group(1).strip(" \t\r\n.,;:")
+        if REFERENCE_LABEL_ONLY_RE.search(line):
+            for following in lines[idx + 1 : idx + 4]:
+                for token_match in re.finditer(r"([A-Z0-9][A-Z0-9\-_]{5,60})", following, re.IGNORECASE):
+                    candidate = token_match.group(1).strip(" \t\r\n.,;:")
+                    if re.search(r"\d", candidate):
+                        return candidate
     return None
 
 
@@ -275,10 +313,29 @@ def _find_recipient(
             if FROM_SECTION_RE.match(following):
                 break
             scan_digits(following)
-            if name is None and re.search(r"[A-Za-z]", following):
+            # Some engines emit the amount value before its label; a money line
+            # is never the recipient name (the before-label fallback handles those).
+            normalized_following = _normalize_money_spacing(following)
+            is_money_line = bool(
+                CURRENCY_MONEY_RE.search(normalized_following)
+                or AMOUNT_LABEL_RE.search(normalized_following)
+            )
+            if name is None and not is_money_line and re.search(r"[A-Za-z]", following):
                 name = _clean_recipient_name(following)
             if name is not None and last4 is not None:
                 break
+
+        if name is None:
+            # Some engines emit the recipient name line just before its label
+            # (reading-order artifact); look back up to two lines.
+            for previous in reversed(lines[max(0, start - 2) : start]):
+                if SEPARATOR_RE.match(previous) or FROM_SECTION_RE.match(previous):
+                    continue
+                if SECTION_STOP_RE.match(previous):
+                    continue
+                if re.search(r"[A-Za-z]", previous):
+                    name = _clean_recipient_name(previous)
+                    break
 
         return name or None, last4 or masked_last4
 
@@ -314,11 +371,16 @@ def _find_source_boxes(lines_words: list[list[Word]], lines: list[str]) -> dict[
     for start, line in enumerate(lines):
         if not FROM_SECTION_RE.match(line):
             continue
-        for idx in range(start + 1, min(start + 7, len(lines))):
+        for idx in range(start + 1, min(start + 5, len(lines))):
             following = lines[idx]
             if SEPARATOR_RE.match(following) or SECTION_STOP_RE.match(following):
                 break
             if RECIPIENT_SECTION_RE.match(following):
+                break
+            # A masked alphabetic name (letter-attached asterisks) after source
+            # lines belongs to the recipient section (some engines emit it
+            # before the To label); standalone **** account tokens do not count.
+            if boxes.get("source_account") and re.search(r"[A-Za-z]\*{2,}", following):
                 break
             words = lines_words[idx] if idx < len(lines_words) else []
             if not words:

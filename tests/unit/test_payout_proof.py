@@ -105,6 +105,67 @@ def test_unionbank_style_screenshot_extracts_all_transfer_fields():
     assert "source_balance" not in result.redaction_boxes
 
 
+PADDLE_STYLE_LINES = [
+    "Transaction   Date",
+    "Reference   Number",
+    "Dec   01 ,  2026   08 : 39   PM",
+    "UB9999999",
+    "Description ONLINE   FUND   TRANSFER",
+    "From   Account MARIA   CLARA",
+    "REYES",
+    "Personal   Savings",
+    "9999",
+    "**** ****",
+    "M ***** A   C **** A   R **** S",
+    "To   Account",
+    "1234   5678   9012",
+    "Amount PHP   3 ,  200.00",
+    "Thank   you   for   using   FakeBank   Online",
+]
+
+
+def test_paddle_style_spaced_ocr_extracts_all_fields():
+    result = extract_payout_fields([_reading(PADDLE_STYLE_LINES)])
+
+    assert result.amount == 3200.00
+    assert result.transfer_date == "2026-12-01 20:39:00"
+    assert result.reference_number == "UB9999999"
+    assert result.recipient_name == "M ***** A C **** A R **** S"
+    assert result.account_last4 == "9012"
+    # Source boxes must not cover the recipient account line (index 12, y=288).
+    box_tops = {box["y"] for box in result.redaction_boxes.get("source_account", [])}
+    assert 288 not in box_tops
+
+
+PADDLE_ORDER_LINES = [
+    "Reference   Number",
+    "Dec   10 ,  2026   12 : 45   AM",
+    "UBTEST101226",
+    "ONLINE   FUND   TRANSFER",
+    "Description",
+    "From   Account",
+    "SBSI   TEST   ACCOUNT",
+    "Personal   Savings",
+    "8144",
+    "**** ****",
+    "JANE   DOE",
+    "To   Account",
+    "1234   5678   3304",
+    "PHP   3 ,  200.00",
+    "Amount",
+]
+
+
+def test_paddle_reading_order_recipient_before_label_and_amount_value_first():
+    result = extract_payout_fields([_reading(PADDLE_ORDER_LINES)])
+
+    assert result.amount == 3200.00
+    assert result.transfer_date == "2026-12-10 00:45:00"
+    assert result.reference_number == "UBTEST101226"
+    assert result.recipient_name == "JANE DOE"
+    assert result.account_last4 == "3304"
+
+
 def test_gcash_style_extracts_amount_fee_reference_and_skips_balance():
     result = extract_payout_fields([_reading(GCASH_LINES)])
 
@@ -205,8 +266,9 @@ async def test_payout_mode_route_does_not_sync_reject_on_quality_failure():
         captured.update(kwargs)
         captured["_args"] = args
 
+    mock_download = AsyncMock(return_value=_tiny_png_bytes())
     with (
-        patch("app.api.routes.ocr._download_file", new=AsyncMock(return_value=_tiny_png_bytes())),
+        patch("app.api.routes.ocr._download_file", mock_download),
         patch.object(MongoDBClient, "create_job", new_callable=AsyncMock),
         patch("app.api.routes.ocr.process_receipt_task") as mock_task,
     ):
@@ -225,6 +287,8 @@ async def test_payout_mode_route_does_not_sync_reject_on_quality_failure():
             )
 
     assert res.status_code == 202
+    # Payout dispatch must return fast (SERMS timeout is 10s): no download/quality in route.
+    mock_download.assert_not_called()
     assert captured.get("mode") == "payout_proof"
     assert captured.get("proof_id") == 77
 
@@ -266,7 +330,7 @@ async def test_payout_pipeline_sends_completed_callback(monkeypatch):
 
     async def fake_send_callback(url, payload):
         sent.append(payload)
-        return True
+        return True, None
 
     monkeypatch.setattr(payout_pipeline, "download_file", AsyncMock(return_value=b"img"))
     monkeypatch.setattr(
@@ -281,10 +345,15 @@ async def test_payout_pipeline_sends_completed_callback(monkeypatch):
     )
     monkeypatch.setattr(
         payout_pipeline,
+        "read_fast",
+        lambda img, lang="eng": _reading(UNIONBANK_LINES),
+    )
+    monkeypatch.setattr(
+        payout_pipeline,
         "read_segment_fast",
         lambda img, lang="eng": _reading(UNIONBANK_LINES),
     )
-    monkeypatch.setattr(payout_pipeline, "send_callback", fake_send_callback)
+    monkeypatch.setattr(payout_pipeline, "send_callback_with_response", fake_send_callback)
     monkeypatch.setattr(MongoDBClient, "update_job_status", AsyncMock())
 
     await payout_pipeline.process_payout_proof(
@@ -311,7 +380,7 @@ async def test_payout_pipeline_sends_rejected_callback_when_amount_missing(monke
 
     async def fake_send_callback(url, payload):
         sent.append(payload)
-        return True
+        return True, None
 
     monkeypatch.setattr(payout_pipeline, "download_file", AsyncMock(return_value=b"img"))
     monkeypatch.setattr(
@@ -326,10 +395,15 @@ async def test_payout_pipeline_sends_rejected_callback_when_amount_missing(monke
     )
     monkeypatch.setattr(
         payout_pipeline,
+        "read_fast",
+        lambda img, lang="eng": _reading(["Reference Number: ABC123456"]),
+    )
+    monkeypatch.setattr(
+        payout_pipeline,
         "read_segment_fast",
         lambda img, lang="eng": _reading(["Reference Number: ABC123456"]),
     )
-    monkeypatch.setattr(payout_pipeline, "send_callback", fake_send_callback)
+    monkeypatch.setattr(payout_pipeline, "send_callback_with_response", fake_send_callback)
     monkeypatch.setattr(MongoDBClient, "update_job_status", AsyncMock())
 
     await payout_pipeline.process_payout_proof(
@@ -343,3 +417,55 @@ async def test_payout_pipeline_sends_rejected_callback_when_amount_missing(monke
 
     assert sent and sent[0]["status"] == "rejected"
     assert "Amount" in sent[0]["rejection_reason"]
+
+
+@pytest.mark.asyncio
+async def test_payout_pipeline_retries_failed_callback(monkeypatch):
+    import app.core.payout_pipeline as payout_pipeline
+    from app.core.image_quality import QualityCheckResult
+    from app.db.mongodb import MongoDBClient
+
+    attempts: list[dict] = []
+    outcomes = iter([(False, None), (False, None), (True, None)])
+
+    async def flaky_send(url, payload):
+        attempts.append(payload)
+        return next(outcomes)
+
+    monkeypatch.setattr(payout_pipeline.settings, "callback_max_retries", 3)
+    monkeypatch.setattr(payout_pipeline.settings, "callback_backoff_seconds", "0,0")
+    monkeypatch.setattr(payout_pipeline, "download_file", AsyncMock(return_value=b"img"))
+    monkeypatch.setattr(
+        payout_pipeline,
+        "load_images",
+        lambda data, url: [Image.new("RGB", (800, 400), "white")],
+    )
+    monkeypatch.setattr(
+        payout_pipeline,
+        "check_image_quality",
+        lambda img: QualityCheckResult(passed=True),
+    )
+    monkeypatch.setattr(
+        payout_pipeline,
+        "read_fast",
+        lambda img, lang="eng": _reading(UNIONBANK_LINES),
+    )
+    monkeypatch.setattr(
+        payout_pipeline,
+        "read_segment_fast",
+        lambda img, lang="eng": _reading(UNIONBANK_LINES),
+    )
+    monkeypatch.setattr(payout_pipeline, "send_callback_with_response", flaky_send)
+    monkeypatch.setattr(MongoDBClient, "update_job_status", AsyncMock())
+
+    await payout_pipeline.process_payout_proof(
+        job_id="job-3",
+        proof_id=80,
+        file_url="https://example.com/proof.jpg",
+        callback_url="https://serms.example.com/callback",
+        source_service="serms",
+        file_urls=None,
+    )
+
+    assert len(attempts) == 3
+    assert attempts[-1]["status"] == "completed"

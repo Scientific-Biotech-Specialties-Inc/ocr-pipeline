@@ -64,8 +64,14 @@ async def process_receipt(
             res = await asyncio.to_thread(check_image_quality, pil_img)
             return idx, url, file_bytes, res
 
-        check_tasks = [_check_one_segment(i, u) for i, u in enumerate(urls)]
-        segment_results = await asyncio.gather(*check_tasks)
+        # Payout mode skips the sync download+quality gate entirely (worker
+        # re-checks once): SERMS dispatches with a 10s timeout, and slow sync
+        # checks there caused timeout-driven duplicate dispatch retries.
+        segment_results = (
+            []
+            if is_payout_mode
+            else await asyncio.gather(*[_check_one_segment(i, u) for i, u in enumerate(urls)])
+        )
         segment_results.sort(key=lambda x: x[0])
 
         non_pdf_results = [item[3] for item in segment_results if item[3] is not None]
