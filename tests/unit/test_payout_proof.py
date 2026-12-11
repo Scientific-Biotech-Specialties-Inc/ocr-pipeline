@@ -177,6 +177,45 @@ def test_gcash_style_extracts_amount_fee_reference_and_skips_balance():
     assert result.account_last4 == "4567"
 
 
+GCASH_EXPRESS_LINES = [
+    "11:13",
+    "Express Send",
+    "AN••••A L.",
+    "+63 917 123 4567",
+    "Sent via GCash",
+    "Amount 150.00",
+    "Total Amount Sent ₱150.00",
+    "Ref No. 7777777777777 Dec 11, 2026 11:13 PM",
+    "By going digital, you reduce your carbon footprint",
+]
+
+
+def test_gcash_express_send_without_recipient_label_extracts_spaced_mobile_last4():
+    result = extract_payout_fields([_reading(GCASH_EXPRESS_LINES)])
+
+    assert result.amount == 150.00
+    assert result.reference_number == "7777777777777"
+    assert result.recipient_name == "AN••••A L."
+    assert result.account_last4 == "4567"
+
+
+def test_sender_mobile_in_from_section_is_not_taken_as_recipient_last4():
+    result = extract_payout_fields(
+        [
+            _reading(
+                [
+                    "From Account",
+                    "0917 123 9999",
+                    "Amount PHP 150.00",
+                    "Reference Number: ABC123456",
+                ]
+            )
+        ]
+    )
+
+    assert result.account_last4 is None
+
+
 def test_inline_label_layout_extracts_slash_date_recipient_and_last4():
     result = extract_payout_fields([_reading(INLINE_LINES)])
 
