@@ -274,6 +274,18 @@ def _digit_groups(text_value: str) -> list[str]:
     return re.findall(r"\d+", text_value)
 
 
+_MOBILE_DIGITS_RE = re.compile(r"^(?:63|0)9\d{9}$")
+
+
+def _standalone_mobile_last4(line: str) -> str | None:
+    """Last 4 of a standalone PH mobile line (spaced/contiguous/dashed), else None."""
+    stripped = line.strip()
+    if not re.fullmatch(r"\+?[\d\s\-]+", stripped):
+        return None
+    joined = re.sub(r"\D", "", stripped)
+    return joined[-4:] if _MOBILE_DIGITS_RE.fullmatch(joined) else None
+
+
 def _find_recipient(
     lines: list[str],
 ) -> tuple[str | None, str | None]:
@@ -354,7 +366,34 @@ def _find_recipient(
         if masked:
             masked_last4 = masked.group(1)
             break
-    return None, masked_last4
+    if masked_last4:
+        return None, masked_last4
+
+    # Fallback: standalone local mobile number (GCash Express Send shows a
+    # masked-name line, then a spaced "+63 ..." number, then "Sent via GCash"
+    # — no recipient label and no masked ending). Only accept a strict
+    # mobile-shaped line before any Amount/Fee/Reference/Date stop line,
+    # outside a From section; the preceding letter line is the name.
+    in_from_section = False
+    previous_name_line: str | None = None
+    for line in lines:
+        if FROM_SECTION_RE.match(line):
+            in_from_section = True
+            continue
+        if RECIPIENT_SECTION_RE.match(line):
+            in_from_section = False
+            continue
+        if in_from_section:
+            continue
+        if SECTION_STOP_RE.match(line):
+            break
+        mobile_last4 = _standalone_mobile_last4(line)
+        if mobile_last4:
+            name = _clean_recipient_name(previous_name_line) if previous_name_line else None
+            return (name or None, mobile_last4)
+        if re.search(r"[A-Za-z]", line) and not re.search(r"\d{4,}", line):
+            previous_name_line = line
+    return None, None
 
 
 def _word_box(words: Sequence[Word]) -> dict:
